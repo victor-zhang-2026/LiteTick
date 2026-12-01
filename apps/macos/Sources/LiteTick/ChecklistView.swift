@@ -361,6 +361,7 @@ private struct TaskRow: View {
     @State private var hovering = false
     @State private var showingCompletion = false
     @State private var editing = false
+    @State private var editClick: NSPoint?
     @State private var draft: String
 
     private var checked: Bool { item.isCompleted || showingCompletion }
@@ -390,7 +391,8 @@ private struct TaskRow: View {
                     .frame(height: 24)
             }.buttonStyle(.plain)
             if editing {
-                EndFocusedTextField(text: $draft, onCommit: commitEdit, onBlur: commitEdit)
+                InlineTaskField(text: $draft, clickLocation: editClick, onCommit: commitEdit)
+                    .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
             } else {
                 Text(item.text)
@@ -400,10 +402,10 @@ private struct TaskRow: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
                     .contentShape(Rectangle())
-                    .onTapGesture { beginEdit() }
+                    .onTapGesture(coordinateSpace: .local) { beginEdit(at: $0) }
                     .onHover { NSCursor.setForTextRegion($0) }
             }
-            if !editing {
+            Group {
                 HStack(spacing: 4) {
                     Button(action: onTogglePinned) {
                         RowActionIcon(systemName: "arrow.up.to.line", weight: .semibold, hoverColor: .liteTickGreen)
@@ -437,6 +439,9 @@ private struct TaskRow: View {
                         )
                 }
             }
+            .opacity(editing ? 0 : 1)
+            .allowsHitTesting(!editing)
+            .accessibilityHidden(editing)
         }
         .frame(minHeight: 24, alignment: .top)
         .padding(.horizontal, 10).padding(.vertical, 11)
@@ -449,7 +454,7 @@ private struct TaskRow: View {
         .contentShape(Rectangle()).onHover { hovering = $0 }
         .animation(.easeOut(duration: 0.18), value: showingCompletion)
         .contextMenu {
-            Button(L10n.edit, action: beginEdit)
+            Button(L10n.edit) { beginEdit() }
             Button(item.isPinned ? L10n.unpinItem : L10n.pinItem, action: onTogglePinned)
             Button(L10n.delete, role: .destructive, action: onDelete)
         }
@@ -460,7 +465,9 @@ private struct TaskRow: View {
         return hovering ? Color.primary.opacity(0.045) : Color.clear
     }
 
-    private func beginEdit() {
+    private func beginEdit(at clickLocation: NSPoint? = nil) {
+        guard !editing else { return }
+        editClick = clickLocation
         draft = item.text
         editing = true
     }
@@ -473,13 +480,13 @@ private struct TaskRow: View {
     }
 }
 
-private struct EndFocusedTextField: NSViewRepresentable {
+private struct InlineTaskField: NSViewRepresentable {
     @Binding var text: String
+    let clickLocation: NSPoint?
     let onCommit: () -> Void
-    let onBlur: () -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(text: $text, onCommit: onCommit, onBlur: onBlur)
+        Coordinator(text: $text, onCommit: onCommit)
     }
 
     func makeNSView(context: Context) -> NSTextField {
@@ -488,18 +495,44 @@ private struct EndFocusedTextField: NSViewRepresentable {
         field.drawsBackground = false
         field.focusRingType = .none
         field.font = .systemFont(ofSize: 13)
-        field.lineBreakMode = .byTruncatingTail
+        field.usesSingleLineMode = false
+        field.cell?.wraps = true
+        field.cell?.isScrollable = false
+        field.lineBreakMode = .byWordWrapping
         field.stringValue = text
         field.delegate = context.coordinator
 
         DispatchQueue.main.async { [weak field] in
             guard let field, let window = field.window else { return }
             window.makeFirstResponder(field)
-            guard let editor = window.fieldEditor(true, for: field) as? NSTextView else { return }
+            guard let editor = field.currentEditor() as? NSTextView else { return }
             editor.insertionPointColor = .liteTickGreen
-            editor.setSelectedRange(NSRange(location: editor.string.utf16.count, length: 0))
+            let index = clickLocation.map { point in
+                // SwiftUI centers the field in the row's minimum 24-point text target.
+                let textRect = field.alignmentRect(forFrame: field.bounds)
+                let topPadding = max(0, (24 - textRect.height) / 2)
+                let fieldPoint = NSPoint(x: textRect.minX + point.x, y: textRect.minY + point.y - topPadding)
+                let localPoint = editor.convert(fieldPoint, from: field)
+                return editor.characterIndexForInsertion(at: localPoint)
+            } ?? editor.string.utf16.count
+            editor.setSelectedRange(NSRange(location: index, length: 0))
+            field.invalidateIntrinsicContentSize()
         }
         return field
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView field: NSTextField, context: Context) -> CGSize? {
+        guard let width = proposal.width, width.isFinite, width > 0 else { return nil }
+        let fieldWidth = field.frame(forAlignmentRect: NSRect(x: 0, y: 0, width: width, height: 0)).width
+        if let editor = field.currentEditor() as? NSTextView,
+           let manager = editor.layoutManager, let container = editor.textContainer,
+           abs(container.size.width - fieldWidth) < 0.5 {
+            manager.ensureLayout(for: container)
+            let height = max(manager.usedRect(for: container).maxY, manager.extraLineFragmentRect.maxY)
+            if height > 0 { return CGSize(width: width, height: ceil(height)) }
+        }
+        let size = field.sizeThatFits(NSSize(width: width, height: .greatestFiniteMagnitude))
+        return CGSize(width: width, height: ceil(size.height))
     }
 
     func updateNSView(_ field: NSTextField, context: Context) {
@@ -509,12 +542,10 @@ private struct EndFocusedTextField: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextFieldDelegate {
         @Binding var text: String
         let onCommit: () -> Void
-        let onBlur: () -> Void
 
-        init(text: Binding<String>, onCommit: @escaping () -> Void, onBlur: @escaping () -> Void) {
+        init(text: Binding<String>, onCommit: @escaping () -> Void) {
             _text = text
             self.onCommit = onCommit
-            self.onBlur = onBlur
         }
 
         func controlTextDidChange(_ notification: Notification) {
@@ -523,7 +554,7 @@ private struct EndFocusedTextField: NSViewRepresentable {
         }
 
         func controlTextDidEndEditing(_ notification: Notification) {
-            onBlur()
+            onCommit()
         }
 
         func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {

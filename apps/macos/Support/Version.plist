@@ -3,9 +3,9 @@
 <plist version="1.0">
 <dict>
 	<key>BuildNumber</key>
-	<integer>37</integer>
+	<integer>42</integer>
 	<key>MarketingVersion</key>
-	<string>1.2.3</string>
+	<string>1.2.4</string>
 	<key>ReleaseChannel</key>
 	<string>stable</string>
 </dict>
